@@ -525,7 +525,8 @@ causal_conv1d_update(const at::Tensor &x,
                      at::Tensor &out,
                      bool silu_activation,
                      const c10::optional<at::Tensor> &cache_seqlens_,
-                     const c10::optional<at::Tensor> &conv_state_indices_
+                     const c10::optional<at::Tensor> &conv_state_indices_,
+                     int pad_slot_id
                      ) {
     auto input_type = x.scalar_type();
     auto weight_type = weight.scalar_type();
@@ -562,6 +563,7 @@ causal_conv1d_update(const at::Tensor &x,
     set_conv_params_fwd(params, batch_size, dim, seqlen, width, x, weight, out,
                         bias_.has_value() ? bias_.value().data_ptr() : nullptr,
                         silu_activation);
+    params.pad_slot_id = pad_slot_id;
     params.conv_state_ptr = conv_state.data_ptr();
     params.conv_state_len = conv_state_len;
     // All stride are in elements, not bytes.

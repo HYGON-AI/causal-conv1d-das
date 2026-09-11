@@ -45,7 +45,7 @@ void causal_conv1d_update_kernel(ConvParamsBase params) {
         : params.conv_state_indices_ptr[batch_id];
 
     // Skip padding tokens.
-    if (conv_state_batch_coord < 0) {
+    if (conv_state_batch_coord < 0 || conv_state_batch_coord == params.pad_slot_id) {
         #pragma unroll 2
         for (int i = 0; i < params.seqlen; ++i) {
             out[i * params.out_l_stride] = input_t(0.f);

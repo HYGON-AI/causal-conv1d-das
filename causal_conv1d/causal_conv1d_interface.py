@@ -191,7 +191,7 @@ def causal_conv1d_ref(
     return out if not return_final_states else (out, final_states_out)
 
 
-def causal_conv1d_update(x, conv_state, weight, bias=None, activation=None, cache_seqlens=None, conv_state_indices=None):
+def causal_conv1d_update(x, conv_state, weight, bias=None, activation=None, cache_seqlens=None, conv_state_indices=None, pad_slot_id=-1):
     """
     x: (batch, dim) or (batch, dim, seqlen)
     conv_state: (batch, dim, state_len), where state_len >= width - 1
@@ -215,7 +215,7 @@ def causal_conv1d_update(x, conv_state, weight, bias=None, activation=None, cach
     if unsqueeze:
         x = x.unsqueeze(-1)
     out = causal_conv1d_update_function(
-        x, conv_state, weight, bias, activation, cache_seqlens, conv_state_indices
+        x, conv_state, weight, bias, activation, cache_seqlens, conv_state_indices, pad_slot_id
     )
     if unsqueeze:
         out = out.squeeze(-1)

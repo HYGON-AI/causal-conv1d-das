@@ -78,6 +78,7 @@ def _causal_conv1d_update_cpp(
     silu_activation: bool,
     cache_seqlens: torch.Tensor | None,
     conv_state_indices: torch.Tensor | None,
+    pad_slot_id: int,
 ) -> None:
     causal_conv1d_cuda.causal_conv1d_update(
         x,
@@ -87,7 +88,8 @@ def _causal_conv1d_update_cpp(
         out,
         silu_activation,
         cache_seqlens,
-        conv_state_indices
+        conv_state_indices,
+        pad_slot_id,
     )
 
 
@@ -196,6 +198,7 @@ def causal_conv1d_update_function(
     silu_activation: bool,
     cache_seqlens: torch.Tensor | None,
     conv_state_indices: torch.Tensor | None,
+    pad_slot_id: int,
 ) -> torch.Tensor:
     out = torch.empty_like(x)
     _causal_conv1d_update_cpp(
@@ -207,5 +210,6 @@ def causal_conv1d_update_function(
         silu_activation=silu_activation,
         cache_seqlens=cache_seqlens,
         conv_state_indices=conv_state_indices,
+        pad_slot_id=pad_slot_id,
     )
     return out

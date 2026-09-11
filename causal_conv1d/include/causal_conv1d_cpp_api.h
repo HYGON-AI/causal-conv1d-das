@@ -25,7 +25,8 @@ void causal_conv1d_update(const at::Tensor& x,
                           at::Tensor& out,
                           bool silu_activation,
                           const c10::optional<at::Tensor>& cache_seqlens,
-                          const c10::optional<at::Tensor>& conv_state_indices);
+                          const c10::optional<at::Tensor>& conv_state_indices,
+                          int pad_slot_id);
 
 void causal_conv1d_fwd_hcu(const at::Tensor& x,
                            const at::Tensor& weight,
@@ -60,9 +61,10 @@ inline at::Tensor update(const at::Tensor& x,
                          const c10::optional<at::Tensor>& bias = c10::nullopt,
                          bool silu_activation = false,
                          const c10::optional<at::Tensor>& cache_seqlens = c10::nullopt,
-                         const c10::optional<at::Tensor>& conv_state_indices = c10::nullopt) {
+                         const c10::optional<at::Tensor>& conv_state_indices = c10::nullopt,
+                         int pad_slot_id = -1) {
   at::Tensor out = at::empty_like(x);
-  causal_conv1d_update(x, conv_state, weight, bias, out, silu_activation, cache_seqlens, conv_state_indices);
+  causal_conv1d_update(x, conv_state, weight, bias, out, silu_activation, cache_seqlens, conv_state_indices, pad_slot_id);
   return out;
 }
 
