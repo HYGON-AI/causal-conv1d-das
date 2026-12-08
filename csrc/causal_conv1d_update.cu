@@ -10,10 +10,11 @@
 #include "causal_conv1d_common.h"
 #include "static_switch.h"
 
-template<int kNThreads_, int kWidth_, typename input_t_, typename weight_t_>
+template<int kNThreads_, int kWidth_, typename input_t_, typename weight_t_, typename index_t_>
 struct Causal_conv1d_update_kernel_traits {
     using input_t = input_t_;
     using weight_t = weight_t_;
+    using index_t = index_t_;
     static constexpr int kNThreads = kNThreads_;
     static constexpr int kWidth = kWidth_;
     static constexpr int kNBytes = sizeof(input_t);
@@ -22,7 +23,7 @@ struct Causal_conv1d_update_kernel_traits {
 
 template<typename Ktraits, bool kIsCircularBuffer>
 __global__ __launch_bounds__(Ktraits::kNThreads)
-void causal_conv1d_update_kernel(ConvParamsBase params) {
+void causal_conv1d_update_kernel(ConvParamsBaseT<typename Ktraits::index_t> params) {
     constexpr int kWidth = Ktraits::kWidth;
     constexpr int kNThreads = Ktraits::kNThreads;
     using input_t = typename Ktraits::input_t;
@@ -113,9 +114,9 @@ void causal_conv1d_update_kernel(ConvParamsBase params) {
     }
 }
 
-template<int kNThreads, int kWidth, typename input_t, typename weight_t>
-void causal_conv1d_update_launch(ConvParamsBase &params, cudaStream_t stream) {
-    using Ktraits = Causal_conv1d_update_kernel_traits<kNThreads, kWidth, input_t, weight_t>;
+template<int kNThreads, int kWidth, typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_update_launch(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
+    using Ktraits = Causal_conv1d_update_kernel_traits<kNThreads, kWidth, input_t, weight_t, index_t>;
     dim3 grid(params.batch, (params.dim + kNThreads - 1) / kNThreads);
     auto kernel = params.cache_seqlens == nullptr
         ? &causal_conv1d_update_kernel<Ktraits, false>
@@ -124,23 +125,31 @@ void causal_conv1d_update_launch(ConvParamsBase &params, cudaStream_t stream) {
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template<typename input_t, typename weight_t>
-void causal_conv1d_update_cuda(ConvParamsBase &params, cudaStream_t stream) {
+template<typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_update_cuda(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
     if (params.width == 2) {
-        causal_conv1d_update_launch<64, 2, input_t, weight_t>(params, stream);
+        causal_conv1d_update_launch<64, 2, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 3) {
-        causal_conv1d_update_launch<64, 3, input_t, weight_t>(params, stream);
+        causal_conv1d_update_launch<64, 3, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 4) {
-        causal_conv1d_update_launch<64, 4, input_t, weight_t>(params, stream);
+        causal_conv1d_update_launch<64, 4, input_t, weight_t, index_t>(params, stream);
     }
 }
 
-template void causal_conv1d_update_cuda<float, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<at::Half, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<at::BFloat16, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<float, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<at::Half, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<at::BFloat16, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<float, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<at::Half, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_update_cuda<at::BFloat16, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
+#define INSTANTIATE_UPDATE(input_t, weight_t) \
+    template void causal_conv1d_update_cuda<input_t, weight_t, uint32_t>( \
+        ConvParamsBaseT<uint32_t> &params, cudaStream_t stream); \
+    template void causal_conv1d_update_cuda<input_t, weight_t, int64_t>( \
+        ConvParamsBaseT<int64_t> &params, cudaStream_t stream)
+
+INSTANTIATE_UPDATE(float, float);
+INSTANTIATE_UPDATE(at::Half, float);
+INSTANTIATE_UPDATE(at::BFloat16, float);
+INSTANTIATE_UPDATE(float, at::Half);
+INSTANTIATE_UPDATE(at::Half, at::Half);
+INSTANTIATE_UPDATE(at::BFloat16, at::Half);
+INSTANTIATE_UPDATE(float, at::BFloat16);
+INSTANTIATE_UPDATE(at::Half, at::BFloat16);
+INSTANTIATE_UPDATE(at::BFloat16, at::BFloat16);
+
+#undef INSTANTIATE_UPDATE

@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <torch/extension.h>
 #include <cuda_fp16.h>
 #include <c10/cuda/CUDAStream.h>
@@ -18,10 +19,11 @@ __device__ __forceinline__ T from_float(float val) { return static_cast<T>(val);
 template <> __device__ __forceinline__ at::Half from_float<at::Half>(float val) { return __float2half(val); }
 template <> __device__ __forceinline__ at::BFloat16 from_float<at::BFloat16>(float val) { return static_cast<at::BFloat16>(val); }
 
-template<int kNThreads_, int kWidth_, int kBlockM_, int kBlockN_, typename input_t_, typename weight_t_>
+template<int kNThreads_, int kWidth_, int kBlockM_, int kBlockN_, typename input_t_, typename weight_t_, typename index_t_>
 struct Causal_conv1d_varlen_fwd_kernel_traits {
     using input_t = input_t_;
     using weight_t = weight_t_;
+    using index_t = index_t_;
     static constexpr int kBlockM = kBlockM_;
     static constexpr int kBlockN = kBlockN_;
     static constexpr int kNThreads = kNThreads_;
@@ -36,9 +38,10 @@ struct Causal_conv1d_varlen_fwd_kernel_traits {
 
 template <typename Ktraits, bool kHasCache, bool kHasInitialStates>
 __global__ __launch_bounds__(256, 1)
-void causal_conv1d_fwd_kernel_hcu(ConvParamsBase params) {
+void causal_conv1d_fwd_kernel_hcu(ConvParamsBaseT<typename Ktraits::index_t> params) {
     using input_t = typename Ktraits::input_t;
     using weight_t = typename Ktraits::weight_t;
+    using index_t = typename Ktraits::index_t;
     constexpr int kWidth = Ktraits::kWidth;
     constexpr int kNThreads = Ktraits::kNThreads;
     constexpr int kBlockM = Ktraits::kBlockM;
@@ -62,20 +65,20 @@ void causal_conv1d_fwd_kernel_hcu(ConvParamsBase params) {
     int segment_len = min(kBlockM, seqlen - token_offset);
     if (segment_len <= 0) return;
 
-    int cache_idx = params.conv_state_indices_ptr != nullptr ? params.conv_state_indices_ptr[batch_idx * params.conv_state_indices_stride] : batch_idx;
+    int cache_idx = params.conv_state_indices_ptr != nullptr ? params.conv_state_indices_ptr[index_t(batch_idx) * params.conv_state_indices_stride] : batch_idx;
     if (cache_idx == params.pad_slot_id) return;
 
-    input_t* conv_states_ptr = reinterpret_cast<input_t*>(params.initial_states_ptr) + cache_idx * params.initial_states_batch_stride + feat * params.initial_states_c_stride;
-    input_t* x_ptr = reinterpret_cast<input_t*>(params.x_ptr) + feat * params.x_c_stride;
-    weight_t* w_ptr = reinterpret_cast<weight_t*>(params.weight_ptr) + feat * params.weight_c_stride;
-    input_t* out_ptr = reinterpret_cast<input_t*>(params.out_ptr) + feat * params.out_c_stride + (seq_start + token_offset) * params.out_l_stride;
+    input_t* conv_states_ptr = reinterpret_cast<input_t*>(params.initial_states_ptr) + index_t(cache_idx) * params.initial_states_batch_stride + index_t(feat) * params.initial_states_c_stride;
+    input_t* x_ptr = reinterpret_cast<input_t*>(params.x_ptr) + index_t(feat) * params.x_c_stride;
+    weight_t* w_ptr = reinterpret_cast<weight_t*>(params.weight_ptr) + index_t(feat) * params.weight_c_stride;
+    input_t* out_ptr = reinterpret_cast<input_t*>(params.out_ptr) + index_t(feat) * params.out_c_stride + (index_t(seq_start) + token_offset) * params.out_l_stride;
 
     // Reuse
     int state_len = params.conv_state_len;
-    int stride_istate_token = params.initial_states_l_stride;
-    int stride_x_token = params.x_l_stride;
-    int stride_w_width = params.weight_width_stride;
-    int stride_o_token = params.out_l_stride;
+    index_t stride_istate_token = params.initial_states_l_stride;
+    index_t stride_x_token = params.x_l_stride;
+    index_t stride_w_width = params.weight_width_stride;
+    index_t stride_o_token = params.out_l_stride;
 
     float col0 = 0.0f, col1 = 0.0f, col2 = 0.0f, col3 = 0.0f;
     bool load_init_state = kHasInitialStates ? params.has_initial_state_ptr[batch_idx] : false;
@@ -203,11 +206,11 @@ void causal_conv1d_fwd_kernel_hcu(ConvParamsBase params) {
 } // anonymous namespace
 
 
-template<int kNThreads, int kWidth, typename input_t, typename weight_t>
-void causal_conv1d_varlen_fwd_launch(ConvParamsBase &params, cudaStream_t stream) {
+template<int kNThreads, int kWidth, typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_varlen_fwd_launch(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
     BOOL_SWITCH(params.initial_states_ptr != nullptr, kHasCache, [&] {
         BOOL_SWITCH(params.has_initial_state_ptr != nullptr, kHasInitialStates, [&] {
-            using Ktraits = Causal_conv1d_varlen_fwd_kernel_traits<kNThreads, kWidth, 64/* kBlockM */, 256/* kBlockN */, input_t, weight_t>;
+            using Ktraits = Causal_conv1d_varlen_fwd_kernel_traits<kNThreads, kWidth, 64/* kBlockM */, 256/* kBlockN */, input_t, weight_t, index_t>;
             const int n_chunks_L = (params.max_seqlen + Ktraits::kBlockM - 1) / Ktraits::kBlockM;
             const int n_chunks_C = (params.dim + Ktraits::kBlockN - 1) / Ktraits::kBlockN;
             
@@ -223,44 +226,46 @@ void causal_conv1d_varlen_fwd_launch(ConvParamsBase &params, cudaStream_t stream
 }
 
 
-template<typename input_t, typename weight_t>
-void causal_conv1d_varlen_fwd_cuda(ConvParamsBase &params, cudaStream_t stream) {
+template<typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_varlen_fwd_cuda(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
     if (params.width == 2) {
-        causal_conv1d_varlen_fwd_launch<256, 2, input_t, weight_t>(params, stream);
+        causal_conv1d_varlen_fwd_launch<256, 2, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 3) {
-        causal_conv1d_varlen_fwd_launch<256, 3, input_t, weight_t>(params, stream);
+        causal_conv1d_varlen_fwd_launch<256, 3, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 4) {
-        causal_conv1d_varlen_fwd_launch<256, 4, input_t, weight_t>(params, stream);
+        causal_conv1d_varlen_fwd_launch<256, 4, input_t, weight_t, index_t>(params, stream);
     }
 }
 
-template<typename input_t, typename weight_t>
-void causal_conv1d_varlen_channellast_fwd_cuda(ConvParamsBase &params, cudaStream_t stream) {
+template<typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_varlen_channellast_fwd_cuda(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
     if (params.width == 2) {
-        causal_conv1d_varlen_fwd_launch<256, 2, input_t, weight_t>(params, stream);
+        causal_conv1d_varlen_fwd_launch<256, 2, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 3) {
-        causal_conv1d_varlen_fwd_launch<256, 3, input_t, weight_t>(params, stream);
+        causal_conv1d_varlen_fwd_launch<256, 3, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 4) {
-        causal_conv1d_varlen_fwd_launch<256, 4, input_t, weight_t>(params, stream);
+        causal_conv1d_varlen_fwd_launch<256, 4, input_t, weight_t, index_t>(params, stream);
     }
 }
 
-template void causal_conv1d_varlen_fwd_cuda<float, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<at::Half, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<at::BFloat16, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<float, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<at::Half, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<at::BFloat16, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<float, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<at::Half, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_fwd_cuda<at::BFloat16, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
+#define INSTANTIATE_VARLEN_FWD(input_t, weight_t) \
+    template void causal_conv1d_varlen_fwd_cuda<input_t, weight_t, uint32_t>( \
+        ConvParamsBaseT<uint32_t> &params, cudaStream_t stream); \
+    template void causal_conv1d_varlen_fwd_cuda<input_t, weight_t, int64_t>( \
+        ConvParamsBaseT<int64_t> &params, cudaStream_t stream); \
+    template void causal_conv1d_varlen_channellast_fwd_cuda<input_t, weight_t, uint32_t>( \
+        ConvParamsBaseT<uint32_t> &params, cudaStream_t stream); \
+    template void causal_conv1d_varlen_channellast_fwd_cuda<input_t, weight_t, int64_t>( \
+        ConvParamsBaseT<int64_t> &params, cudaStream_t stream)
 
-template void causal_conv1d_varlen_channellast_fwd_cuda<float, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<at::Half, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<at::BFloat16, float>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<float, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<at::Half, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<at::BFloat16, at::Half>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<float, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<at::Half, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
-template void causal_conv1d_varlen_channellast_fwd_cuda<at::BFloat16, at::BFloat16>(ConvParamsBase &params, cudaStream_t stream);
+INSTANTIATE_VARLEN_FWD(float, float);
+INSTANTIATE_VARLEN_FWD(at::Half, float);
+INSTANTIATE_VARLEN_FWD(at::BFloat16, float);
+INSTANTIATE_VARLEN_FWD(float, at::Half);
+INSTANTIATE_VARLEN_FWD(at::Half, at::Half);
+INSTANTIATE_VARLEN_FWD(at::BFloat16, at::Half);
+INSTANTIATE_VARLEN_FWD(float, at::BFloat16);
+INSTANTIATE_VARLEN_FWD(at::Half, at::BFloat16);
+INSTANTIATE_VARLEN_FWD(at::BFloat16, at::BFloat16);
+
+#undef INSTANTIATE_VARLEN_FWD
