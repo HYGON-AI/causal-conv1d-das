@@ -11,9 +11,11 @@
 
 #include <c10/cuda/CUDAStream.h>
 #include <torch/python.h>
+#include <type_traits>
 #include <vector>
 
 #include "causal_conv1d.h"
+#include "static_switch.h"
 
 #define CHECK_SHAPE(x, ...) TORCH_CHECK(x.sizes() == torch::IntArrayRef({__VA_ARGS__}), #x " must have shape (" #__VA_ARGS__ ")")
 
@@ -50,20 +52,21 @@ void causal_conv1d_fwd_cuda(ConvParamsBase &params, cudaStream_t stream);
 template <typename input_t, typename weight_t>
 void causal_conv1d_channellast_fwd_cuda(ConvParamsBase &params, cudaStream_t stream);
 
-template<typename input_t, typename weight_t>
-void causal_conv1d_varlen_fwd_cuda(ConvParamsBase &params, cudaStream_t stream);
-template <typename input_t, typename weight_t>
-void causal_conv1d_varlen_channellast_fwd_cuda(ConvParamsBase &params, cudaStream_t stream);
+template<typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_varlen_fwd_cuda(ConvParamsBaseT<index_t> &params, cudaStream_t stream);
+template <typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_varlen_channellast_fwd_cuda(ConvParamsBaseT<index_t> &params, cudaStream_t stream);
 
 template<typename input_t, typename weight_t>
 void causal_conv1d_bwd_cuda(ConvParamsBwd &params, cudaStream_t stream);
 template<typename input_t, typename weight_t>
 void causal_conv1d_channellast_bwd_cuda(ConvParamsBwd &params, cudaStream_t stream);
 
-template<typename input_t, typename weight_t>
-void causal_conv1d_update_cuda(ConvParamsBase &params, cudaStream_t stream);
+template<typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_update_cuda(ConvParamsBaseT<index_t> &params, cudaStream_t stream);
 
-void set_conv_params_fwd(ConvParamsBase &params,
+template<typename index_t>
+void set_conv_params_fwd(ConvParamsBaseT<index_t> &params,
                          // sizes
                          const size_t batch,
                          const size_t dim,
@@ -314,64 +317,67 @@ void causal_conv1d_fwd_hcu(const at::Tensor &x,
         silu_activation = (act == "silu" || act == "swish");
     }
 
-    ConvParamsBase params;
-    set_conv_params_fwd(params, batch_size, dim, seqlen, width, x, weight, out,
-                        bias_.has_value() ? bias_.value().data_ptr() : nullptr,
-                        silu_activation, true /* varlen */);
-    
-    // cu_seqlen
-    TORCH_CHECK(query_start_loc.is_cuda());
-    TORCH_CHECK(query_start_loc.scalar_type() == torch::kInt32); 
-    params.query_start_loc_ptr = query_start_loc.data_ptr<int32_t>();
-    params.max_seqlen = max_seqlen;
-    params.pad_slot_id = pad_slot_id;
+    BOOL_SWITCH(int64_t(dim) * seqlen > (1LL << 32), kIsLarge, [&] {
+        using index_t = std::conditional_t<kIsLarge, int64_t, uint32_t>;
+        ConvParamsBaseT<index_t> params;
+        set_conv_params_fwd(params, batch_size, dim, seqlen, width, x, weight, out,
+                            bias_.has_value() ? bias_.value().data_ptr() : nullptr,
+                            silu_activation, true /* varlen */);
 
-    if (initial_states_.has_value()) {
-        auto initial_states = initial_states_.value();
-        TORCH_CHECK(initial_states.scalar_type() == input_type);
-        TORCH_CHECK(initial_states.is_cuda());
-        // CHECK_SHAPE(initial_states, batch_size, dim, width - 1); // The first dimension is num_block
-        params.initial_states_ptr = initial_states.data_ptr();
-        params.initial_states_batch_stride = initial_states.stride(0);  // here is `num_block`, to match vllm memory management strategy.
-        params.initial_states_c_stride = initial_states.stride(1);
-        params.initial_states_l_stride = initial_states.stride(2);
-        params.conv_state_len = width - 1;
-    } else {
-        params.initial_states_ptr = nullptr;
-    }
+        // cu_seqlen
+        TORCH_CHECK(query_start_loc.is_cuda());
+        TORCH_CHECK(query_start_loc.scalar_type() == torch::kInt32);
+        params.query_start_loc_ptr = query_start_loc.data_ptr<int32_t>();
+        params.max_seqlen = max_seqlen;
+        params.pad_slot_id = pad_slot_id;
 
-    if (cache_indices.has_value()) {
-        auto conv_state_indices = cache_indices.value();
-        TORCH_CHECK(conv_state_indices.scalar_type() == torch::kInt32)
-        TORCH_CHECK(conv_state_indices.is_cuda());
-        params.conv_state_indices_ptr = conv_state_indices.data_ptr<int32_t>();
-        params.conv_state_indices_stride = conv_state_indices.stride(0);
-    } else {
-        params.conv_state_indices_ptr = nullptr;
-    }
+        if (initial_states_.has_value()) {
+            auto initial_states = initial_states_.value();
+            TORCH_CHECK(initial_states.scalar_type() == input_type);
+            TORCH_CHECK(initial_states.is_cuda());
+            // CHECK_SHAPE(initial_states, batch_size, dim, width - 1); // The first dimension is num_block
+            params.initial_states_ptr = initial_states.data_ptr();
+            params.initial_states_batch_stride = initial_states.stride(0);  // here is `num_block`, to match vllm memory management strategy.
+            params.initial_states_c_stride = initial_states.stride(1);
+            params.initial_states_l_stride = initial_states.stride(2);
+            params.conv_state_len = width - 1;
+        } else {
+            params.initial_states_ptr = nullptr;
+        }
 
-    if (has_initial_state_.has_value()) {
-        auto has_initial_state = has_initial_state_.value();
-        TORCH_CHECK(has_initial_state.scalar_type() == torch::kBool)
-        TORCH_CHECK(has_initial_state.is_cuda());
-        TORCH_CHECK(has_initial_state.stride(0) == 1)
-        params.has_initial_state_ptr = has_initial_state.data_ptr<bool>();
-    }
+        if (cache_indices.has_value()) {
+            auto conv_state_indices = cache_indices.value();
+            TORCH_CHECK(conv_state_indices.scalar_type() == torch::kInt32)
+            TORCH_CHECK(conv_state_indices.is_cuda());
+            params.conv_state_indices_ptr = conv_state_indices.data_ptr<int32_t>();
+            params.conv_state_indices_stride = conv_state_indices.stride(0);
+        } else {
+            params.conv_state_indices_ptr = nullptr;
+        }
 
-    // Otherwise the kernel will be launched from cuda:0 device
+        if (has_initial_state_.has_value()) {
+            auto has_initial_state = has_initial_state_.value();
+            TORCH_CHECK(has_initial_state.scalar_type() == torch::kBool)
+            TORCH_CHECK(has_initial_state.is_cuda());
+            TORCH_CHECK(has_initial_state.stride(0) == 1)
+            params.has_initial_state_ptr = has_initial_state.data_ptr<bool>();
+        }
+
+        // Otherwise the kernel will be launched from cuda:0 device
 #if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 6)
-    c10::DeviceGuard device_guard(x.device());
+        c10::DeviceGuard device_guard(x.device());
 #else
-    at::cuda::CUDAGuard device_guard{x.device()};
+        at::cuda::CUDAGuard device_guard{x.device()};
 #endif
-    auto stream = at::cuda::getCurrentCUDAStream().stream();
-    DISPATCH_ITYPE_FLOAT_AND_HALF_AND_BF16(x.scalar_type(), "causal_conv1d_fwd_hcu", [&] {
-        DISPATCH_WTYPE_FLOAT_AND_HALF_AND_BF16(weight.scalar_type(), "causal_conv1d_fwd_hcu", [&] {
-            if (!is_channel_last) {
-                causal_conv1d_varlen_fwd_cuda<input_t, weight_t>(params, stream);
-            } else {
-                causal_conv1d_varlen_channellast_fwd_cuda<input_t, weight_t>(params, stream);
-            }
+        auto stream = at::cuda::getCurrentCUDAStream().stream();
+        DISPATCH_ITYPE_FLOAT_AND_HALF_AND_BF16(x.scalar_type(), "causal_conv1d_fwd_hcu", [&] {
+            DISPATCH_WTYPE_FLOAT_AND_HALF_AND_BF16(weight.scalar_type(), "causal_conv1d_fwd_hcu", [&] {
+                if (!is_channel_last) {
+                    causal_conv1d_varlen_fwd_cuda<input_t, weight_t, index_t>(params, stream);
+                } else {
+                    causal_conv1d_varlen_channellast_fwd_cuda<input_t, weight_t, index_t>(params, stream);
+                }
+            });
         });
     });
 }
@@ -525,7 +531,8 @@ causal_conv1d_update(const at::Tensor &x,
                      at::Tensor &out,
                      bool silu_activation,
                      const c10::optional<at::Tensor> &cache_seqlens_,
-                     const c10::optional<at::Tensor> &conv_state_indices_
+                     const c10::optional<at::Tensor> &conv_state_indices_,
+                     int pad_slot_id
                      ) {
     auto input_type = x.scalar_type();
     auto weight_type = weight.scalar_type();
@@ -558,17 +565,6 @@ causal_conv1d_update(const at::Tensor &x,
         CHECK_SHAPE(bias, dim);
     }
 
-    ConvParamsBase params;
-    set_conv_params_fwd(params, batch_size, dim, seqlen, width, x, weight, out,
-                        bias_.has_value() ? bias_.value().data_ptr() : nullptr,
-                        silu_activation);
-    params.conv_state_ptr = conv_state.data_ptr();
-    params.conv_state_len = conv_state_len;
-    // All stride are in elements, not bytes.
-    params.conv_state_batch_stride = conv_state.stride(0);
-    params.conv_state_c_stride = conv_state.stride(1);
-    params.conv_state_l_stride = conv_state.stride(2);
-
     if (conv_state_indices_.has_value()) {
         auto conv_state_indices = conv_state_indices_.value();
         TORCH_CHECK(conv_state_indices.scalar_type() == torch::kInt32)
@@ -578,11 +574,8 @@ causal_conv1d_update(const at::Tensor &x,
 
         int conv_state_entries = conv_state.size(0);
         CHECK_SHAPE(conv_state, conv_state_entries, dim, conv_state_len);
-
-        params.conv_state_indices_ptr = conv_state_indices.data_ptr<int32_t>();
     } else {
         CHECK_SHAPE(conv_state, batch_size, dim, conv_state_len);
-        params.conv_state_indices_ptr = nullptr;
     }
 
     if (cache_seqlens_.has_value()) {
@@ -591,9 +584,6 @@ causal_conv1d_update(const at::Tensor &x,
         TORCH_CHECK(cache_seqlens.is_cuda());
         TORCH_CHECK(cache_seqlens.stride(-1) == 1);
         CHECK_SHAPE(cache_seqlens, batch_size);
-        params.cache_seqlens = cache_seqlens.data_ptr<int32_t>();
-    } else {
-        params.cache_seqlens = nullptr;
     }
 
     // Otherwise the kernel will be launched from cuda:0 device
@@ -604,9 +594,28 @@ causal_conv1d_update(const at::Tensor &x,
     at::cuda::CUDAGuard device_guard{x.device()};
 #endif
     auto stream = at::cuda::getCurrentCUDAStream().stream();
-    DISPATCH_ITYPE_FLOAT_AND_HALF_AND_BF16(x.scalar_type(), "causal_conv1d_update", [&] {
-        DISPATCH_WTYPE_FLOAT_AND_HALF_AND_BF16(weight.scalar_type(), "causal_conv1d_update", [&] {
-            causal_conv1d_update_cuda<input_t, weight_t>(params, stream);
+    BOOL_SWITCH(int64_t(batch_size) * dim * seqlen > (1LL << 32), kIsLarge, [&] {
+        using index_t = std::conditional_t<kIsLarge, int64_t, uint32_t>;
+        ConvParamsBaseT<index_t> params;
+        set_conv_params_fwd(params, batch_size, dim, seqlen, width, x, weight, out,
+                            bias_.has_value() ? bias_.value().data_ptr() : nullptr,
+                            silu_activation);
+        params.pad_slot_id = pad_slot_id;
+        params.conv_state_ptr = conv_state.data_ptr();
+        params.conv_state_len = conv_state_len;
+        // All strides are in elements, not bytes.
+        params.conv_state_batch_stride = conv_state.stride(0);
+        params.conv_state_c_stride = conv_state.stride(1);
+        params.conv_state_l_stride = conv_state.stride(2);
+        params.conv_state_indices_ptr = conv_state_indices_.has_value()
+            ? conv_state_indices_.value().data_ptr<int32_t>() : nullptr;
+        params.cache_seqlens = cache_seqlens_.has_value()
+            ? cache_seqlens_.value().data_ptr<int32_t>() : nullptr;
+
+        DISPATCH_ITYPE_FLOAT_AND_HALF_AND_BF16(x.scalar_type(), "causal_conv1d_update", [&] {
+            DISPATCH_WTYPE_FLOAT_AND_HALF_AND_BF16(weight.scalar_type(), "causal_conv1d_update", [&] {
+                causal_conv1d_update_cuda<input_t, weight_t, index_t>(params, stream);
+            });
         });
     });
 }

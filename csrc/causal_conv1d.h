@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include <cstdint>
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-struct ConvParamsBase {
-    using index_t = uint32_t;
+template<typename index_t_>
+struct ConvParamsBaseT {
+    using index_t = index_t_;
 
     int batch, dim, seqlen, width;
     int max_seqlen;
@@ -59,6 +62,8 @@ struct ConvParamsBase {
 
     int pad_slot_id;
 };
+
+using ConvParamsBase = ConvParamsBaseT<uint32_t>;
 
 struct ConvParamsBwd: public ConvParamsBase {
     index_t dx_batch_stride;
