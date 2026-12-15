@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-project_dir="${CI_PROJECT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+project_dir="${GITHUB_WORKSPACE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 cd "${project_dir}"
 
-platform="${AUDITWHEEL_PLAT:-manylinux_2_28_x86_64}"
+if [[ -n "${AUDITWHEEL_PLAT:-}" ]]; then
+  platform="${AUDITWHEEL_PLAT}"
+else
+  glibc_ver="$(ldd --version | awk '{print $NF}' | head -n1 | tr -d '\n' | tr '.' '_')"
+  platform="manylinux_${glibc_ver}_x86_64"
+fi
 
 # auditwheel needs to resolve PyTorch shared libraries while inspecting the wheel,
 # but these libraries are deliberately excluded from vendoring below.
-torch_path="$(python -c 'import os, torch; print(os.path.dirname(torch.__file__))')"
+torch_path="$(python3 -c 'import os, torch; print(os.path.dirname(torch.__file__))')"
 export LD_LIBRARY_PATH="${torch_path}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 raw_wheels=(dist/causal_conv1d-*linux_x86_64.whl)
@@ -20,7 +25,7 @@ raw_wheels=(dist/causal_conv1d-*linux_x86_64.whl)
 
 echo "[REPAIR] platform=${platform}"
 
-auditwheel repair \
+python3 -m auditwheel repair \
   --plat "${platform}" \
   --strip \
   --exclude libgalaxyhip.so.5 \

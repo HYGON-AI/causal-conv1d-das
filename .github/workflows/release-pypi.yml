@@ -1,0 +1,173 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: release-pypi
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      dtk_version:
+        description: "DTK 版本"
+        required: false
+        default: "26.10"
+      torch_version:
+        description: "PyTorch 版本"
+        required: false
+        default: "2.13.0"
+      py_version:
+        description: "Python 版本"
+        required: false
+        default: "3.12"
+      commit:
+        description: "要构建的 commit SHA (留空使用触发分支最新提交)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  MAX_JOBS: "32"
+  HIP_ARCHITECTURES: "gfx938;gfx936;gfx928"
+
+jobs:
+  compile:
+    concurrency:
+      group: release-nightly-hcu-${{ github.ref }}-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+      cancel-in-progress: true
+    runs-on: hygon-build
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('{{"include":[{{"dtk_version":"{0}","torch_version":"{1}","py_version":"{2}"}}]}}', inputs.dtk_version, inputs.torch_version, inputs.py_version)) || fromJSON('{"include":[{"dtk_version":"26.04","torch_version":"2.10.0","py_version":"3.10"},{"dtk_version":"26.04","torch_version":"2.11.0","py_version":"3.10"},{"dtk_version":"26.04","torch_version":"2.10.0","py_version":"3.12"},{"dtk_version":"26.04","torch_version":"2.11.0","py_version":"3.12"},{"dtk_version":"26.10","torch_version":"2.11.0","py_version":"3.12"},{"dtk_version":"26.10","torch_version":"2.13.0","py_version":"3.12"}]}') }}
+    env:
+      TORCH_VERSION: ${{ matrix.torch_version }}
+      DTK_VERSION: ${{ matrix.dtk_version }}
+      PY_VERSION: ${{ matrix.py_version }}
+    container:
+      # DTK 基础镜像, 自带 /opt/dtk; 设备与共享内存由 ARC job 模板注入
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-rockylinux8.6-py${{ matrix.py_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 仅手动触发且填写了 commit 时才覆盖; push 一律构建最新提交
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.commit || github.sha }}
+
+      - name: 配置内网 pip 源
+        shell: bash
+        run: |
+          {
+            echo "PIP_INDEX_URL=${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
+            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
+          } >> "${GITHUB_ENV}"
+
+      - name: 安装 AICC
+        shell: bash
+        env:
+          RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+        run: |
+          set -euo pipefail
+          # DTK 26.04 使用 AICC 1.0.0; DTK 26.10 及以上使用 AICC 2.0.0
+          if [[ "${DTK_VERSION}" == "26.04" ]]; then
+            AICC_MAJOR_VERSION="1.0.0"
+          else
+            AICC_MAJOR_VERSION="2.0.0"
+          fi
+          wget -O /tmp/hcu_llvm_installer.sh "${RESOURCE_SERVER_URL}/ai_cc/Nightly/hcu_llvm_installer.sh"
+          bash /tmp/hcu_llvm_installer.sh --major "${AICC_MAJOR_VERSION}"
+          rm -f /tmp/hcu_llvm_installer.sh
+
+      - name: 安装 torch 与编译依赖
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -c "import sys; print('python=', sys.version)"
+          python3 -m pip install --no-cache-dir packaging
+          TORCH_REQUIREMENT="$(python3 .github/scripts/find_latest_wheel.py \
+            torch \
+            --public-version "${TORCH_VERSION}" \
+            --sort build-time)"
+          echo "Installing latest Torch build: ${TORCH_REQUIREMENT}"
+          python3 -m pip install --no-cache-dir "${TORCH_REQUIREMENT}"
+          python3 -c "import torch; print('torch=', torch.__version__, 'hip=', torch.version.hip)"
+          python3 -m pip install --no-cache-dir \
+            "setuptools==79.0.1" wheel ninja "numpy==1.26.4" auditwheel "patchelf==0.17.2.4"
+
+      - name: 编译 manylinux wheel
+        shell: bash
+        run: |
+          set -eo pipefail
+          # DTK 的 env.sh 可能引用未初始化变量, 在 set -u 之前加载
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          set -u
+
+          PY_TAG="cp${PY_VERSION//./}"
+          rm -rf build dist output ./*.egg-info
+          bash build.sh
+
+          test -n "$(find dist -maxdepth 1 -name 'causal_conv1d-*-linux_x86_64.whl' -print -quit)"
+          bash .github/scripts/repair_manylinux.sh
+
+          # 确认产出的是当前 job 期望的 Python ABI, 防止误上传到错误的 python 版本
+          test -n "$(find dist -maxdepth 1 -name "causal_conv1d-*-${PY_TAG}-*manylinux*.whl" -print -quit)"
+          ls -lh dist/*.whl
+
+      - name: CIUpload REPAIR 与最终导入验证
+        shell: bash
+        run: |
+          set -eo pipefail
+          # shellcheck disable=SC1091
+          source /opt/dtk/env.sh
+          set -u
+
+          python3 -m pip install --no-cache-dir ciupload
+          python3 -c "from wheel.wheelfile import WheelFile; import ciupload; print('CIUpload runtime dependencies are ready')"
+
+          DTK_VER=$(tr -d '.' < /opt/dtk/.info/rocm_version)
+          WHEEL_COMMIT_SHA="$(git rev-parse HEAD)"
+
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VER}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "${WHEEL_COMMIT_SHA}" \
+            --outputdir output \
+            -f dist/causal_conv1d-*manylinux*.whl
+
+          test -n "$(find output -maxdepth 1 -name 'causal_conv1d-*manylinux*.whl' -print -quit)"
+          ls -lh output/*.whl
+
+          # 上传前对最终 manylinux wheel 做基本导入检查
+          python3 -m pip install --no-cache-dir --force-reinstall --no-deps output/causal_conv1d-*manylinux*.whl
+          python3 -c "import causal_conv1d, torch; print('causal_conv1d final manylinux import OK; torch=', torch.__version__)"
+
+      - name: CIUpload NIGHTLY
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          DTK_VER=$(tr -d '.' < /opt/dtk/.info/rocm_version)
+          CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${{ secrets.PYPI_PASSWORD }}" \
+            --dtk_version "${DTK_VER}" \
+            -f output/*.whl --record
+
+      - name: 归档 wheel
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: causal-conv1d-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          path: output/*.whl
+          if-no-files-found: error
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
