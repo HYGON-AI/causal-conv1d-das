@@ -7,6 +7,7 @@ import sysconfig
 from causal_conv1d.causal_conv1d_interface import causal_conv1d_fn, causal_conv1d_update, causal_conv1d_fn_hcu
 
 
+# Return the installed C++ header directory.
 def get_include():
     return os.path.join(os.path.dirname(__file__), "include")
 
