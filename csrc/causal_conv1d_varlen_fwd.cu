@@ -6,8 +6,19 @@
 #include "causal_conv1d.h"
 #include "causal_conv1d_common.h"
 #include "static_switch.h"
+#include "numeric_types.h"
 
 namespace {
+
+template <typename T>
+using VarlenVecElement = std::conditional_t<std::is_same_v<T, at::Half>, half_t,
+    std::conditional_t<std::is_same_v<T, at::BFloat16>, bhalf_t, T>>;
+
+template <typename T, int kElts>
+using VarlenElementVec = std::conditional_t<kElts == 8, vec8_Element<VarlenVecElement<T>>,
+    std::conditional_t<kElts == 4,
+    std::conditional_t<std::is_same_v<T, float>, vec4_fp32, vec4_Element<VarlenVecElement<T>>>,
+    std::conditional_t<kElts == 2, vec2_Element<VarlenVecElement<T>>, T>>>;
 
 template <typename T>
 __device__ __forceinline__ float to_float(T val) { return static_cast<float>(val); }
@@ -220,7 +231,7 @@ struct Causal_conv1d_channellast_varlen_fwd_kernel_traits {
     using vec_t = typename BytesToType<kNBytesPerLoad>::Type;
 };
 
-template<typename Ktraits, bool kHasCache, bool kHasInitialStates>
+template<typename Ktraits, bool kHasCache, bool kHasInitialStates, bool kHasBias>
 __global__ __launch_bounds__(Ktraits::kNThreads)
 void causal_conv1d_channellast_varlen_fwd_kernel(ConvParamsBaseT<typename Ktraits::index_t> params) {
     using input_t = typename Ktraits::input_t;
@@ -257,19 +268,38 @@ void causal_conv1d_channellast_varlen_fwd_kernel(ConvParamsBaseT<typename Ktrait
     weight_t *weight = reinterpret_cast<weight_t *>(params.weight_ptr) + index_t(channel_id) * params.weight_c_stride;
     input_t *conv_states = !kHasCache ? nullptr : reinterpret_cast<input_t *>(params.initial_states_ptr)
         + index_t(cache_idx) * params.initial_states_batch_stride + index_t(channel_id) * params.initial_states_c_stride;
-    const int state_len = params.conv_state_len;
+    constexpr int kStateLen = kWidth - 1;
     const bool load_initial_state = kHasCache && kHasInitialStates && params.has_initial_state_ptr[batch_id];
 
     // Keep the sliding window in registers, with kNElts consecutive channels per thread.
     float x_vals[kWidth][kNElts] = {0};
     if (chunk_l_id == 0) {
         if (load_initial_state) {
-            #pragma unroll
-            for (int w = 0; w < kWidth - 1; ++w) {
+            constexpr int kStateVecBytes = Ktraits::kNBytesPerLoad;
+            const auto state_l_stride = params.initial_states_l_stride;
+            const bool state_vector = params.initial_states_c_stride == 1
+                && state_l_stride % kNElts == 0
+                && reinterpret_cast<uint64_t>(conv_states) % kStateVecBytes == 0;
+            if (state_vector) {
+                struct StateValues { input_t channels[kNElts]; };
                 #pragma unroll
-                for (int i = 0; i < kNElts; ++i) {
-                    x_vals[w][i] = float(conv_states[index_t(i) * params.initial_states_c_stride
-                        + index_t(state_len - (kWidth - 1) + w) * params.initial_states_l_stride]);
+                for (int w = 0; w < kStateLen; ++w) {
+                    const auto *state = conv_states + index_t(w) * state_l_stride;
+                    const vec_t packed = *reinterpret_cast<const vec_t *>(state);
+                    const auto values = __builtin_bit_cast(StateValues, packed);
+                    #pragma unroll
+                    for (int i = 0; i < kNElts; ++i) {
+                        x_vals[w][i] = float(values.channels[i]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int w = 0; w < kStateLen; ++w) {
+                    const auto *state = conv_states + index_t(w) * state_l_stride;
+                    #pragma unroll
+                    for (int i = 0; i < kNElts; ++i) {
+                        x_vals[w][i] = float(state[index_t(i) * params.initial_states_c_stride]);
+                    }
                 }
             }
         }
@@ -280,46 +310,148 @@ void causal_conv1d_channellast_varlen_fwd_kernel(ConvParamsBaseT<typename Ktrait
             for (int i = 0; i < kNElts; ++i) {
                 input_t *state = conv_states + index_t(i) * params.initial_states_c_stride;
                 input_t *x_channel = x + index_t(i) * params.x_c_stride;
-                if (seqlen < state_len) {
-                    for (int s = 0; s < state_len - seqlen; ++s) {
+                if (seqlen < kStateLen) {
+                    for (int s = 0; s < kStateLen - seqlen; ++s) {
                         state[index_t(s) * params.initial_states_l_stride] = load_initial_state
                             ? state[index_t(s + seqlen) * params.initial_states_l_stride] : input_t(0.f);
                     }
                 }
-                const int state_start = state_len > seqlen ? state_len - seqlen : 0;
-                for (int s = state_start; s < state_len; ++s) {
+                const int state_start = kStateLen > seqlen ? kStateLen - seqlen : 0;
+                for (int s = state_start; s < kStateLen; ++s) {
                     state[index_t(s) * params.initial_states_l_stride] =
-                        x_channel[index_t(seq_end - state_len + s) * params.x_l_stride];
+                        x_channel[index_t(seq_end - kStateLen + s) * params.x_l_stride];
                 }
             }
         }
     } else {
         // Later chunks load their history from x, independently of the in-place cache update.
         #pragma unroll
-        for (int w = 0; w < kWidth - 1; ++w) {
+        for (int w = 0; w < kStateLen; ++w) {
             input_t x_vals_load[kNElts];
             reinterpret_cast<vec_t *>(x_vals_load)[0] = *reinterpret_cast<vec_t *>(
-                x + (index_t(seq_start) + token_offset - (kWidth - 1) + w) * params.x_l_stride);
+                x + (index_t(seq_start) + token_offset - kStateLen + w) * params.x_l_stride);
             #pragma unroll
             for (int i = 0; i < kNElts; ++i) { x_vals[w][i] = float(x_vals_load[i]); }
         }
     }
 
-    float bias_vals[kNElts];
-    float weight_vals[kWidth][kNElts];
-    #pragma unroll
-    for (int i = 0; i < kNElts; ++i) {
-        bias_vals[i] = params.bias_ptr == nullptr ? 0.f : float(reinterpret_cast<weight_t *>(params.bias_ptr)[channel_id + i]);
-        #pragma unroll
-        for (int w = 0; w < kWidth; ++w) {
-            weight_vals[w][i] = float(weight[index_t(i) * params.weight_c_stride + index_t(w) * params.weight_width_stride]);
+    float bias_vals[kNElts] = {};
+    if constexpr (kHasBias) {
+        const weight_t *bias = reinterpret_cast<const weight_t *>(params.bias_ptr) + channel_id;
+        constexpr int kBiasBytes = kNElts * int(sizeof(weight_t));
+        constexpr int kBiasVecBytes = kBiasBytes < 16 ? kBiasBytes : 16;
+        constexpr int kBiasVecElts = kBiasVecBytes / sizeof(weight_t);
+        bool bias_vector = false;
+        if constexpr (kBiasVecElts > 1) {
+            bias_vector = reinterpret_cast<uint64_t>(bias) % kBiasVecBytes == 0;
+            if (bias_vector) {
+                using bias_vec_t = VarlenElementVec<weight_t, kBiasVecElts>;
+                const auto *packed_bias = reinterpret_cast<const bias_vec_t *>(bias);
+                #pragma unroll
+                for (int v = 0; v < kBiasBytes / kBiasVecBytes; ++v) {
+                    const bias_vec_t packed = packed_bias[v];
+                    #pragma unroll
+                    for (int i = 0; i < kBiasVecElts; ++i) {
+                        const auto lane = packed[i];
+                        bias_vals[v * kBiasVecElts + i] = float(__builtin_bit_cast(weight_t, lane));
+                    }
+                }
+            }
+        }
+        if (!bias_vector) {
+            #pragma unroll
+            for (int i = 0; i < kNElts; ++i) { bias_vals[i] = float(bias[i]); }
         }
     }
 
-    for (int l = 0; l < segment_len; ++l) {
+    float weight_vals[kWidth][kNElts];
+    // The natural [dim, width] layout keeps one thread's weights in a single run.
+    constexpr int kWeightElts = kNElts * kWidth;
+    constexpr int kWeightVecBytes = 16;
+    constexpr int kWeightVecElts = kWeightVecBytes / sizeof(weight_t);
+    using weight_vec_t = VarlenElementVec<weight_t, kWeightVecElts>;
+    const bool weight_vector = (kWeightElts % kWeightVecElts) == 0
+        && params.weight_c_stride == kWidth && params.weight_width_stride == 1
+        && reinterpret_cast<uint64_t>(weight) % kWeightVecBytes == 0;
+    if (weight_vector) {
+        constexpr int kWeightVecCount = (kWeightElts + kWeightVecElts - 1) / kWeightVecElts;
+        weight_vec_t weight_load[kWeightVecCount];
+        const auto *packed_weight = reinterpret_cast<const weight_vec_t *>(weight);
+        #pragma unroll
+        for (int v = 0; v < kWeightVecCount; ++v) { weight_load[v] = packed_weight[v]; }
+        #pragma unroll
+        for (int i = 0; i < kNElts; ++i) {
+            #pragma unroll
+            for (int w = 0; w < kWidth; ++w) {
+                const int offset = i * kWidth + w;
+                const auto lane = weight_load[offset / kWeightVecElts][offset % kWeightVecElts];
+                weight_vals[w][i] = float(__builtin_bit_cast(weight_t, lane));
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int i = 0; i < kNElts; ++i) {
+            #pragma unroll
+            for (int w = 0; w < kWidth; ++w) {
+                weight_vals[w][i] = float(weight[index_t(i) * params.weight_c_stride
+                    + index_t(w) * params.weight_width_stride]);
+            }
+        }
+    }
+
+    const bool silu_activation = params.silu_activation;
+    const index_t x_token_base = index_t(seq_start) + token_offset;
+
+    // Main convolution loop: kWidth tokens per iteration, loads issued up front
+    int l = 0;
+    for (; l + kWidth <= segment_len; l += kWidth) {
+        input_t x_load[kWidth][kNElts];
+        #pragma unroll
+        for (int u = 0; u < kWidth; ++u) {
+            reinterpret_cast<vec_t *>(x_load[u])[0] = *reinterpret_cast<vec_t *>(
+                x + (x_token_base + l + u) * params.x_l_stride);
+        }
+
+        // x_vals_win[u + w] is token (l + u) - (kWidth - 1 - w)
+        float x_vals_win[kWidth - 1 + kWidth][kNElts];
+        #pragma unroll
+        for (int w = 0; w < kWidth - 1; ++w) {
+            #pragma unroll
+            for (int i = 0; i < kNElts; ++i) { x_vals_win[w][i] = x_vals[w][i]; }
+        }
+        #pragma unroll
+        for (int u = 0; u < kWidth; ++u) {
+            #pragma unroll
+            for (int i = 0; i < kNElts; ++i) { x_vals_win[kWidth - 1 + u][i] = float(x_load[u][i]); }
+        }
+
+        #pragma unroll
+        for (int u = 0; u < kWidth; ++u) {
+            input_t out_vals_store[kNElts];
+            #pragma unroll
+            for (int i = 0; i < kNElts; ++i) {
+                float out_val = bias_vals[i];
+                #pragma unroll
+                for (int w = 0; w < kWidth; ++w) { out_val += weight_vals[w][i] * x_vals_win[u + w][i]; }
+                if (silu_activation) { out_val = out_val / (1 + expf(-out_val)); }
+                out_vals_store[i] = input_t(out_val);
+            }
+            *reinterpret_cast<vec_t *>(out + index_t(l + u) * params.out_l_stride) =
+                reinterpret_cast<vec_t *>(out_vals_store)[0];
+        }
+
+        #pragma unroll
+        for (int w = 0; w < kWidth - 1; ++w) {
+            #pragma unroll
+            for (int i = 0; i < kNElts; ++i) { x_vals[w][i] = x_vals_win[kWidth + w][i]; }
+        }
+    }
+
+    // Tail: fewer than kWidth tokens remain, so fall back to the rotating window.
+    for (; l < segment_len; ++l) {
         input_t x_vals_load[kNElts];
         reinterpret_cast<vec_t *>(x_vals_load)[0] = *reinterpret_cast<vec_t *>(
-            x + (index_t(seq_start) + token_offset + l) * params.x_l_stride);
+            x + (x_token_base + l) * params.x_l_stride);
         #pragma unroll
         for (int i = 0; i < kNElts; ++i) { x_vals[kWidth - 1][i] = float(x_vals_load[i]); }
 
@@ -329,7 +461,7 @@ void causal_conv1d_channellast_varlen_fwd_kernel(ConvParamsBaseT<typename Ktrait
             float out_val = bias_vals[i];
             #pragma unroll
             for (int w = 0; w < kWidth; ++w) { out_val += weight_vals[w][i] * x_vals[w][i]; }
-            if (params.silu_activation) { out_val = out_val / (1 + expf(-out_val)); }
+            if (silu_activation) { out_val = out_val / (1 + expf(-out_val)); }
             out_vals_store[i] = input_t(out_val);
         }
         *reinterpret_cast<vec_t *>(out + index_t(l) * params.out_l_stride) = reinterpret_cast<vec_t *>(out_vals_store)[0];
@@ -376,19 +508,59 @@ void causal_conv1d_varlen_fwd_cuda(ConvParamsBaseT<index_t> &params, cudaStream_
     }
 }
 
-template<int kNThreads, int kWidth, int kNBytesPerLoad, typename input_t, typename weight_t, typename index_t>
+template<int kNThreads, int kWidth, int kBlockM, int kNBytesPerLoad, typename input_t, typename weight_t, typename index_t>
 void causal_conv1d_channellast_varlen_fwd_launch(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
     BOOL_SWITCH(params.initial_states_ptr != nullptr, kHasCache, [&] {
         BOOL_SWITCH(params.has_initial_state_ptr != nullptr, kHasInitialStates, [&] {
-            using Ktraits = Causal_conv1d_channellast_varlen_fwd_kernel_traits<kNThreads, kWidth, 64, kNBytesPerLoad, input_t, weight_t, index_t>;
+            using Ktraits = Causal_conv1d_channellast_varlen_fwd_kernel_traits<kNThreads, kWidth, kBlockM, kNBytesPerLoad, input_t, weight_t, index_t>;
             const int n_chunks_L = (params.max_seqlen + Ktraits::kBlockM - 1) / Ktraits::kBlockM;
             const int n_chunks_C = (params.dim + Ktraits::kBlockN - 1) / Ktraits::kBlockN;
             dim3 grid(params.batch, n_chunks_L, n_chunks_C);
-            auto kernel = &causal_conv1d_channellast_varlen_fwd_kernel<Ktraits, kHasCache, kHasInitialStates>;
-            kernel<<<grid, Ktraits::kNThreads, 0, stream>>>(params);
+            BOOL_SWITCH(params.bias_ptr != nullptr, kHasBias, [&] {
+                auto kernel = &causal_conv1d_channellast_varlen_fwd_kernel<Ktraits, kHasCache, kHasInitialStates, kHasBias>;
+                kernel<<<grid, Ktraits::kNThreads, 0, stream>>>(params);
+            });
             C10_CUDA_KERNEL_LAUNCH_CHECK();
         });
     });
+}
+
+template<int kWidth, int kNBytesPerLoad, typename input_t, typename weight_t, typename index_t>
+void causal_conv1d_channellast_varlen_fwd_launch_config(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
+    if constexpr (kNBytesPerLoad < 16) {
+        // Small channel tiles need more independent token chunks.
+        causal_conv1d_channellast_varlen_fwd_launch<64, kWidth, 32, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+    } else if constexpr (sizeof(input_t) == 4) {
+        if (params.max_seqlen <= 256) {
+            causal_conv1d_channellast_varlen_fwd_launch<64, kWidth, 32, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        } else if (params.dim >= 4096 && params.max_seqlen >= 512) {
+            // Wider FP32 tiles amortize weights and history over more tokens.
+            causal_conv1d_channellast_varlen_fwd_launch<64, kWidth, 128, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        } else {
+            causal_conv1d_channellast_varlen_fwd_launch<256, kWidth, 64, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        }
+    } else {
+        if (params.dim < 4096) {
+            causal_conv1d_channellast_varlen_fwd_launch<64, kWidth, 32, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+            return;
+        }
+        // Around 256 in-flight CTAs fill the GPU while keeping each token stream long
+        constexpr int kNThreads = 256;
+        constexpr int kBlockN = kNThreads * (kNBytesPerLoad / sizeof(input_t));
+        const long chunks_c = (long(params.dim) + kBlockN - 1) / kBlockN;
+        const long work = long(params.batch) * params.max_seqlen * chunks_c;
+        int block_m = 32;
+        while (block_m < 256 && long(block_m) * 256 < work) { block_m *= 2; }
+        if (block_m <= 32) {
+            causal_conv1d_channellast_varlen_fwd_launch<kNThreads, kWidth, 32, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        } else if (block_m == 64) {
+            causal_conv1d_channellast_varlen_fwd_launch<kNThreads, kWidth, 64, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        } else if (block_m == 128) {
+            causal_conv1d_channellast_varlen_fwd_launch<kNThreads, kWidth, 128, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        } else {
+            causal_conv1d_channellast_varlen_fwd_launch<kNThreads, kWidth, 256, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        }
+    }
 }
 
 template<int kNBytesPerLoad, typename input_t, typename weight_t, typename index_t>
@@ -397,17 +569,17 @@ void causal_conv1d_channellast_varlen_fwd_dispatch(ConvParamsBaseT<index_t> &par
     // Sliced tensors may have unaligned data pointers or token strides.
     if (params.x_c_stride != 1 || params.out_c_stride != 1
         || params.x_l_stride % kNElts != 0 || params.out_l_stride % kNElts != 0
-        || reinterpret_cast<uintptr_t>(params.x_ptr) % kNBytesPerLoad != 0
-        || reinterpret_cast<uintptr_t>(params.out_ptr) % kNBytesPerLoad != 0) {
+        || reinterpret_cast<uint64_t>(params.x_ptr) % kNBytesPerLoad != 0
+        || reinterpret_cast<uint64_t>(params.out_ptr) % kNBytesPerLoad != 0) {
         causal_conv1d_varlen_fwd_cuda<input_t, weight_t, index_t>(params, stream);
         return;
     }
     if (params.width == 2) {
-        causal_conv1d_channellast_varlen_fwd_launch<256, 2, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        causal_conv1d_channellast_varlen_fwd_launch_config<2, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 3) {
-        causal_conv1d_channellast_varlen_fwd_launch<256, 3, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        causal_conv1d_channellast_varlen_fwd_launch_config<3, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 4) {
-        causal_conv1d_channellast_varlen_fwd_launch<256, 4, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        causal_conv1d_channellast_varlen_fwd_launch_config<4, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
     }
 }
 
