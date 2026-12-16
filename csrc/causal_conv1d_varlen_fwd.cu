@@ -508,11 +508,11 @@ void causal_conv1d_varlen_fwd_cuda(ConvParamsBaseT<index_t> &params, cudaStream_
     }
 }
 
-template<int kNThreads, int kWidth, int kNBytesPerLoad, typename input_t, typename weight_t, typename index_t>
+template<int kNThreads, int kWidth, int kBlockM, int kNBytesPerLoad, typename input_t, typename weight_t, typename index_t>
 void causal_conv1d_channellast_varlen_fwd_launch(ConvParamsBaseT<index_t> &params, cudaStream_t stream) {
     BOOL_SWITCH(params.initial_states_ptr != nullptr, kHasCache, [&] {
         BOOL_SWITCH(params.has_initial_state_ptr != nullptr, kHasInitialStates, [&] {
-            using Ktraits = Causal_conv1d_channellast_varlen_fwd_kernel_traits<kNThreads, kWidth, 64, kNBytesPerLoad, input_t, weight_t, index_t>;
+            using Ktraits = Causal_conv1d_channellast_varlen_fwd_kernel_traits<kNThreads, kWidth, kBlockM, kNBytesPerLoad, input_t, weight_t, index_t>;
             const int n_chunks_L = (params.max_seqlen + Ktraits::kBlockM - 1) / Ktraits::kBlockM;
             const int n_chunks_C = (params.dim + Ktraits::kBlockN - 1) / Ktraits::kBlockN;
             dim3 grid(params.batch, n_chunks_L, n_chunks_C);
@@ -575,11 +575,11 @@ void causal_conv1d_channellast_varlen_fwd_dispatch(ConvParamsBaseT<index_t> &par
         return;
     }
     if (params.width == 2) {
-        causal_conv1d_channellast_varlen_fwd_launch<256, 2, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        causal_conv1d_channellast_varlen_fwd_launch_config<2, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 3) {
-        causal_conv1d_channellast_varlen_fwd_launch<256, 3, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        causal_conv1d_channellast_varlen_fwd_launch_config<3, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
     } else if (params.width == 4) {
-        causal_conv1d_channellast_varlen_fwd_launch<256, 4, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
+        causal_conv1d_channellast_varlen_fwd_launch_config<4, kNBytesPerLoad, input_t, weight_t, index_t>(params, stream);
     }
 }
 
