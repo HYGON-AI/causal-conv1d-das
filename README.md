@@ -33,6 +33,15 @@ cd causal-conv1d
 python setup.py bdist_wheel # build. Then goto ./dist to install the whl to python 3rd party library path
 ```
 
+For HIP builds, set `CAUSAL_CONV1D_CODE_OBJECT_VERSION` to `5` or `6` to select
+the code object version. Leaving it unset or empty keeps the compiler default.
+For example, to build for a runtime that requires version 5 on gfx936, run
+the following in a clean build directory.
+
+```bash
+HIP_ARCHITECTURES=gfx936 CAUSAL_CONV1D_CODE_OBJECT_VERSION=5 python setup.py bdist_wheel
+```
+
 Test the correctness of `causal conv1d`
 
 ```bash
