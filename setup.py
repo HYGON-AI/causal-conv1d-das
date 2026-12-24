@@ -213,6 +213,12 @@ if not SKIP_CUDA_BUILD:
         torch._C._GLIBCXX_USE_CXX11_ABI = True
 
     if HIP_BUILD:
+        cov = os.getenv("CAUSAL_CONV1D_CODE_OBJECT_VERSION")
+        if cov:
+            if cov not in ("5", "6"):
+                raise ValueError("CAUSAL_CONV1D_CODE_OBJECT_VERSION must be 5 or 6")
+            cc_flag.append(f"-mcode-object-version={cov}")
+
         archs = os.getenv('HIP_ARCHITECTURES')
         if archs is not None:
             archs_list = archs.strip().split(";")
